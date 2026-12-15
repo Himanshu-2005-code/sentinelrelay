@@ -6,7 +6,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.join(__dirname, "../data");
 fs.mkdirSync(dataDir, { recursive: true });
 
-// Uses built-in Node 22+ node:sqlite if available, with atomic JSON-file fallback for Node 20
 let sqliteDb = null;
 try {
   const { DatabaseSync } = await import("node:sqlite");
@@ -67,7 +66,7 @@ export function saveCallSession(session) {
   fs.writeFileSync(jsonPath, JSON.stringify(all, null, 2));
 }
 
-export function listRecentCalls(limit = 15) {
+export function listRecentCalls(limit = 20) {
   if (sqliteDb) {
     const rows = sqliteDb
       .prepare("SELECT * FROM calls ORDER BY updated_at DESC LIMIT ?")

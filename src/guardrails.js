@@ -68,7 +68,6 @@ export function evaluateDispatchGuardrail(session, rawArgs) {
     };
   }
 
-  // Hard deterministic gate: caller must have explicitly confirmed AFTER ticket was read back
   if (!parsed.data.callerConfirmed || !session.readBackDelivered) {
     return {
       allowed: false,

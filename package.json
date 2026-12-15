@@ -1,12 +1,12 @@
 {
   "name": "sentinelrelay",
-  "version": "2.0.0",
-  "description": "Sub-second, guardrail-verified bilingual voice dispatch agent with streaming ConversationRelay, Voice Intelligence, SQLite persistence & prompt-injection defense",
+  "version": "2.2.0",
+  "description": "Sub-second, guardrail-verified bilingual voice dispatch agent with 3D WebGL Telemetry Core, multi-view command center navigation, streaming ConversationRelay, Voice Intelligence & prompt-injection defense",
   "main": "src/server.js",
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test tests/guardrails.test.js"
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

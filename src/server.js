@@ -14,6 +14,13 @@ import {
   evaluateDispatchGuardrail,
 } from "./guardrails.js";
 import { saveCallSession, listRecentCalls } from "./db.js";
+import {
+  buildPreferredModels,
+  filterFlashModels,
+  resolveModelChain,
+  generateWithFallback,
+} from "./models.js";
+import { buildIntakeTwiml, buildHandoffTwiml, buildWhisperTwiml } from "./twiml.js";
 
 dotenv.config();
 
@@ -34,14 +41,7 @@ const twilioClient =
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-// Dynamic Model Discovery + Ordered Fallback Chain
-const PREFERRED_MODELS = [
-  process.env.GEMINI_MODEL,
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-4-hydrogen",
-  "gemini-3-flash-preview",
-].filter(Boolean);
+const PREFERRED_MODELS = buildPreferredModels();
 
 let resolvedModels = [...PREFERRED_MODELS];
 
@@ -49,16 +49,12 @@ async function discoverModels() {
   if (!process.env.GEMINI_API_KEY) return;
   try {
     const pager = await ai.models.list();
-    const available = [];
+    const ids = [];
     for await (const m of pager) {
-      const id = (m.name || "").replace(/^models\//, "");
-      if (id.includes("flash") || id.includes("hydrogen")) available.push(id);
+      ids.push((m.name || "").replace(/^models\//, ""));
     }
-    if (available.length > 0) {
-      const matched = PREFERRED_MODELS.filter((p) => available.includes(p));
-      const extras = available.filter((a) => !matched.includes(a));
-      resolvedModels = [...new Set([...matched, ...extras])];
-    }
+    const available = filterFlashModels(ids);
+    resolvedModels = resolveModelChain(PREFERRED_MODELS, available);
     console.log("Active Gemini model chain:", resolvedModels.slice(0, 4));
   } catch (err) {
     console.warn("Model discovery skipped:", err.message);
@@ -66,20 +62,9 @@ async function discoverModels() {
 }
 
 async function generateStreamWithFallback(params) {
-  let lastErr;
-  for (const model of resolvedModels) {
-    try {
-      return await ai.models.generateContentStream({ ...params, model });
-    } catch (err) {
-      lastErr = err;
-      const status = err?.status || err?.code;
-      if (status === 404 || status === 429 || status === 503 || String(err.message).includes("not found")) {
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw lastErr;
+  return generateWithFallback(resolvedModels, (model) =>
+    ai.models.generateContentStream({ ...params, model })
+  );
 }
 
 const shouldValidateTwilio =
@@ -99,7 +84,6 @@ function broadcastTelemetry(event) {
   }
 }
 
-// 1. TwiML Entrypoint: ConversationRelay + Dual-Channel Recording for Voice Intelligence
 app.post("/twiml", twilioAuthMiddleware, (req, res) => {
   const host = process.env.PUBLIC_HOST || req.headers.host;
   const callSid = req.body.CallSid || `demo-${Date.now()}`;
@@ -121,38 +105,9 @@ app.post("/twiml", twilioAuthMiddleware, (req, res) => {
 
   broadcastTelemetry({ type: "CALL_STARTED", callSid, from });
 
-  const response = new twilio.twiml.VoiceResponse();
-
-  // Enable call recording so Twilio Voice Intelligence can extract post-call transcript & entities
-  response.start().recording({
-    recordingStatusCallback: `https://${host}/twiml/recording-status`,
-    recordingStatusCallbackEvent: ["completed"],
-    channels: "dual",
-  });
-
-  const connect = response.connect({
-    action: `https://${host}/twiml/handoff`,
-  });
-
-  const relayConfig = {
-    url: `wss://${host}/ws/voice`,
-    welcomeGreeting:
-      "SentinelRelay Dispatch. Tell me what happened and your location in English or Hindi—you can interrupt me anytime.",
-    interruptible: "true",
-    dtmfDetection: "true",
-  };
-
-  if (process.env.TTS_PROVIDER) relayConfig.ttsProvider = process.env.TTS_PROVIDER;
-  if (process.env.TTS_VOICE) relayConfig.voice = process.env.TTS_VOICE;
-
-  const relay = connect.conversationRelay(relayConfig);
-  relay.parameter({ name: "callSid", value: callSid });
-  relay.parameter({ name: "callerNumber", value: from });
-
-  res.type("text/xml").send(response.toString());
+  res.type("text/xml").send(buildIntakeTwiml({ host, callSid, from }));
 });
 
-// 2. Twilio Voice Intelligence Post-Call Pipeline
 app.post("/twiml/recording-status", twilioAuthMiddleware, async (req, res) => {
   res.sendStatus(200);
   const { CallSid: callSid, RecordingSid: recordingSid } = req.body;
@@ -197,7 +152,6 @@ app.post("/twiml/recording-status", twilioAuthMiddleware, async (req, res) => {
   }
 });
 
-// 3. Warm Human Supervisor Transfer with Whisper Briefing
 app.post("/twiml/handoff", twilioAuthMiddleware, (req, res) => {
   const callSid = req.body.CallSid || "unknown";
   let handoff = {};
@@ -207,33 +161,19 @@ app.post("/twiml/handoff", twilioAuthMiddleware, (req, res) => {
     handoff = { reason: req.body.HandoffData || "Supervisor requested" };
   }
 
-  const response = new twilio.twiml.VoiceResponse();
+  const host = process.env.PUBLIC_HOST || req.headers.host;
   const supervisor = process.env.ESCALATION_SUPERVISOR_NUMBER;
-
   if (supervisor) {
-    const host = process.env.PUBLIC_HOST || req.headers.host;
-    const summaryParam = encodeURIComponent(
-      `${handoff.urgency || "HIGH"} priority: ${handoff.issue || handoff.reason || "Caller escalation"} at ${handoff.location || "unverified location"}`
-    );
     broadcastTelemetry({ type: "AGENT_CONNECT_DIALING", callSid, supervisor, handoff });
-    const dial = response.dial({ callerId: process.env.TWILIO_PHONE_NUMBER });
-    dial.number({ url: `https://${host}/twiml/whisper?summary=${summaryParam}` }, supervisor);
-  } else {
-    response.say("No live supervisor line is configured in this environment. Your verified incident packet has been saved.");
-    response.hangup();
   }
 
-  res.type("text/xml").send(response.toString());
+  res.type("text/xml").send(buildHandoffTwiml({ host, handoff }));
 });
 
 app.post("/twiml/whisper", twilioAuthMiddleware, (req, res) => {
-  const summary = req.query.summary || "Urgent SentinelRelay escalation.";
-  const response = new twilio.twiml.VoiceResponse();
-  response.say(`SentinelRelay warm transfer. ${summary}. Connecting caller now.`);
-  res.type("text/xml").send(response.toString());
+  res.type("text/xml").send(buildWhisperTwiml(req.query.summary));
 });
 
-// 4. Judge Console APIs (Config, SQLite History, Outbound Call Trigger)
 app.get("/api/config", async (_req, res) => {
   let accountType = "Unknown";
   if (twilioClient && process.env.TWILIO_ACCOUNT_SID) {
@@ -253,7 +193,7 @@ app.get("/api/config", async (_req, res) => {
 });
 
 app.get("/api/history", (_req, res) => {
-  res.json({ calls: listRecentCalls(15) });
+  res.json({ calls: listRecentCalls(20) });
 });
 
 app.post("/api/trigger-call", async (req, res) => {
@@ -279,7 +219,6 @@ app.post("/api/trigger-call", async (req, res) => {
   }
 });
 
-// 5. Zod-Validated Tools & Deterministic Guardrail Execution
 const tools = [
   {
     functionDeclarations: [
@@ -345,7 +284,7 @@ async function executeTool(callSid, name, rawArgs) {
 
     session.ticket = { ...session.ticket, ...parsed.data };
     session.stage = "VERIFYING";
-    session.readBackDelivered = true; // Next spoken turn delivers read-back to caller
+    session.readBackDelivered = true;
     saveCallSession(session);
     broadcastTelemetry({ type: "TICKET_UPDATED", callSid, ticket: session.ticket });
     return { status: "updated", ticket: session.ticket, instruction: "Read back issue and location now and ask caller to confirm." };
@@ -407,7 +346,6 @@ async function executeTool(callSid, name, rawArgs) {
   return { status: "unknown_tool" };
 }
 
-// Helper: Stream Gemini tokens directly into Twilio ConversationRelay WebSocket
 async function streamModelTurn({ ws, contents, systemInstruction, includeTools = false, onFirstToken }) {
   const stream = await generateStreamWithFallback({
     contents,
@@ -433,7 +371,6 @@ async function streamModelTurn({ ws, contents, systemInstruction, includeTools =
         if (onFirstToken) onFirstToken();
       }
       fullText += piece;
-      // Stream incremental text token immediately to Twilio ConversationRelay TTS
       ws.send(JSON.stringify({ type: "text", token: piece, last: false }));
     }
   }
@@ -445,11 +382,10 @@ async function streamModelTurn({ ws, contents, systemInstruction, includeTools =
   return { text: fullText, functionCalls };
 }
 
-// 6. WebSocket Multiplexer
 wss.on("connection", (ws, req) => {
   if (req.url === "/ws/dashboard") {
     dashboardClients.add(ws);
-    ws.send(JSON.stringify({ type: "SNAPSHOT", calls: listRecentCalls(10) }));
+    ws.send(JSON.stringify({ type: "SNAPSHOT", calls: listRecentCalls(15) }));
     ws.on("close", () => dashboardClients.delete(ws));
     return;
   }
@@ -491,7 +427,6 @@ wss.on("connection", (ws, req) => {
       const userText = msg.voicePrompt;
       const session = activeCalls.get(callSid);
 
-      // Voice Prompt-Injection Screen
       const injectionCheck = detectVoicePromptInjection(userText);
       if (injectionCheck.detected && session) {
         session.injectionFlagged = true;
@@ -604,6 +539,6 @@ wss.on("connection", (ws, req) => {
 const PORT = process.env.PORT || 8080;
 discoverModels().finally(() => {
   server.listen(PORT, () => {
-    console.log(`SentinelRelay v2 running on http://localhost:${PORT}`);
+    console.log(`SentinelRelay v2.2 running on http://localhost:${PORT}`);
   });
 });
